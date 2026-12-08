@@ -1,0 +1,545 @@
+NANOINFER - ARCHITECTURE AND PROJECT PLAN
+==========================================
+Status: M1-M5 built and passing. M6-M12 planned below.
+Verified today: 127 tests executed, 0 failures, 1 skipped (needs a real HF checkpoint), 117s on CPU.
+
+
+1. WHAT THIS PROJECT IS
+------------------------
+nanoinfer is an LLM inference engine written from scratch on top of raw PyTorch. No vLLM, no
+HuggingFace `generate`, no HuggingFace modeling code anywhere in the runtime path. HF is only used
+in the test suite, as the reference we diff against for correctness.
+
+Goal: a serving engine for Llama and Qwen2 family models (target sizes: Qwen2.5-0.5B / 1.5B / 7B,
+plus Llama checkpoints) that eventually has the same feature set people associate with vLLM:
+continuous batching, PagedAttention-style KV memory, prefix caching, speculative decoding,
+weight-only INT8/INT4 quantization, CUDA graphs, custom Triton kernels, tensor/pipeline
+parallelism, and an OpenAI-compatible HTTP server.
+
+Dev machine is CPU-only and runs tiny random-weight models for testing. Real numbers (throughput,
+perplexity, speedups) only ever come from runs on the two A6000 machines, and are reported only
+after they are actually measured - nothing in this document that is marked "measured" is a guess.
+
+Build order: the codebase is built milestone by milestone, and milestones are never rewritten -
+each one is added on top of the previous one. Old public functions/classes keep working; if a
+milestone needs to touch old code, the old tests must still pass afterward.
+
+
+2. HOW WE WORK (the rules we hold every milestone to)
+------------------------------------------------------
+These apply to M6 onward exactly as they applied to M1-M5:
+
+ - Append-only. A new milestone sits on top of the same tree. Nothing that already works is allowed
+   to silently break. If something must be refactored, the old call sites keep working and the old
+   tests prove it.
+
+ - Tests come with the code, not after it. Every milestone ships its own test file
+   (tests/test_mN.py) with edge cases and error paths, not just the happy path.
+
+ - Full regression every time. After finishing a milestone we run the ENTIRE suite, M1 through the
+   new one, in one sitting, and report real per-file counts - not "should still pass."
+
+ - Mutation testing. For every milestone we take >= 8 realistic bugs (wrong sign, off-by-one, wrong
+   axis swapped, missing branch, etc.), inject one bug at a time into an isolated copy of the repo,
+   and run that milestone's tests against it. Every single mutant has to get caught by some test. If
+   one survives, that is a gap in the tests, and we add a test that kills it - we do not touch the
+   mutant list to make the report look clean.
+
+ - Tests have to be hard to pass by accident. No tiny tied-weight model that would pass even if the
+   code did nothing. Models used in tests are untied, randomly initialized with a fixed seed, and we
+   assert at setup time that the model is not degenerate (e.g. it does not output the same token for
+   every input).
+
+ - Exactness where exactness is promised. Greedy decoding has to produce the literal same token ids
+   as the non-optimized reference path - not "close", identical. Sampling has to preserve the exact
+   target distribution, checked with a stated number of trials and a stated total-variation bound.
+   The only place we allow approximate numbers is quantization, and only with a tolerance we state
+   and justify.
+
+ - No invented numbers. We never estimate or round up a benchmark result. A number is either
+   measured on stated hardware with a stated dtype/batch/prompt length, or it is marked "not
+   verified." CPU-sandbox timings are smoke tests to prove the code runs, never performance claims.
+
+ - Every milestone ships four things together: the code + tests, a benchmark script that writes a
+   CSV, a README section (what it does, how to run it, its limits), and a version bump.
+
+ - Every milestone is delivered as one zip (nanoinfer_mN.zip) containing the whole repo. Before
+   handoff we unzip it fresh and run the full suite from that tree, to make sure nothing was left
+   out by accident.
+
+ - Code quality baseline: type hints, docstrings on public functions/classes, error messages that
+   name the actual bad value (not just "invalid input"), no silent fallbacks that hide a bug, fixed
+   seeds in tests, and no single test allowed to take more than ~60s on CPU.
+
+ - If something in a spec is impossible or ambiguous, we say so directly instead of shipping a
+   fake version of it.
+
+
+3. REPO LAYOUT (as it exists right now)
+-----------------------------------------
+nanoinfer/
+  model/
+    config.py     - ModelConfig: reads HF config.json, validates model_type, computes head_dim
+    layers.py      - RMSNorm, RoPE, GQA attention (SDPA-based), MLP, transformer Block
+    llama.py       - CausalLM: embedding + N blocks + norm + lm_head, dense and paged forward paths
+    loader.py      - loads safetensors weights from an HF checkpoint folder into CausalLM
+  cache/
+    kv_cache.py    - KVCache: one contiguous pre-allocated K/V tensor pair per layer
+    paged.py       - BlockAllocator + PagedKVCache: block-based KV memory (vLLM-style paging)
+  decoding/
+    sampling.py    - filtered_probs (temperature/top_k/top_p), sample
+    generate.py    - single/equal-length-batch greedy & sampled decode with a KVCache
+    batch_generate.py - ragged (left-padded, unequal-length) batch decode
+    speculative.py - speculative_generate, speculative_verify, DraftModel, NgramDrafter, SpecStats
+  scheduler/
+    static_batch.py - fixed-size batch scheduler + closed-loop serving simulator (M3 baseline)
+    continuous.py    - ContinuousScheduler: iteration-level scheduling, FCFS, preemption
+  engine/
+    engine.py      - LLMEngine: owns the PagedKVCache + ContinuousScheduler, runs the step loop
+    serve.py       - closed-loop serving simulator wired to LLMEngine (comparable to static_batch's)
+  tests/           - test_parity_tiny.py, test_m2.py, test_m3.py, test_m4.py, test_m5.py,
+                     test_parity_real.py (needs a real checkpoint, skips cleanly without one)
+  benchmarks/      - bench_decode, bench_serving, bench_continuous, bench_spec, workload generator
+  README.md, pyproject.toml, requirements.txt
+
+
+4. END-TO-END ARCHITECTURE: HOW A REQUEST ACTUALLY FLOWS
+------------------------------------------------------------
+Think of the system in four layers, each one only depending on the layer below it:
+
+  Layer 1 - MODEL (model/)
+    A plain nn.Module decoder-only transformer (Llama / Qwen2 architecture), hand-written: token
+    embedding -> N x [RMSNorm -> attention(RoPE, GQA) -> residual -> RMSNorm -> SwiGLU MLP ->
+    residual] -> final RMSNorm -> lm_head. It has three forward modes:
+      - plain forward(ids, cache=None): no cache, O(n^2) prefill-style, used for parity tests.
+      - forward(ids, cache=KVCache, attention_mask=...): incremental decode against a dense,
+        contiguous per-sequence cache.
+      - forward_paged(ids, positions, kv=PagedKVCache, pb=PagedBatch): incremental decode against
+        block-paged KV memory shared across many sequences.
+    All three modes share the same weights and the same attention math - they are different memory
+    layouts for the K/V tensors, not different models.
+
+  Layer 2 - CACHE (cache/)
+    Two interchangeable KV memory strategies behind the model:
+      - KVCache: one big pre-allocated [batch, kv_heads, max_len, head_dim] tensor per layer, per
+        sequence-batch. Simple, used by M2/M3/M5 (single sequence or equal-length static batches).
+      - PagedKVCache: KV memory is one shared pool of fixed-size blocks across ALL sequences in the
+        engine. Each sequence just owns a list of block ids (its "block table"); a sequence grows
+        by grabbing one more block when it needs it, and gives blocks back the instant it finishes.
+        This is what makes continuous batching possible - no sequence reserves memory it is not
+        currently using.
+
+  Layer 3 - SCHEDULING (scheduler/)
+      - static_batch.py: the simple baseline - fixed batch size, a batch starts only when a slot is
+        free, and the WHOLE batch waits for its slowest row before any response leaves. This is
+        intentionally the "naive" comparison point.
+      - continuous.py (ContinuousScheduler): decides, every single engine iteration, which
+        sequences get a prefill, which get one more decode step, and which (if the KV pool is full)
+        get preempted and pushed back to the queue to be recomputed later. Admission is strict
+        FCFS (first-come-first-served) so no request starves. This is the Orca/vLLM-style
+        "iteration-level scheduling" idea.
+
+  Layer 4 - ENGINE (engine/)
+      - LLMEngine wires a model + PagedKVCache + ContinuousScheduler together behind three calls:
+        add_request(prompt, max_new_tokens, params), step() (run exactly one scheduling iteration),
+        and run_until_done()/generate() for simple offline use. Each request can have its own
+        sampling parameters (temperature/top_k/top_p/seed) and its own stopping token.
+
+  Cutting across all four layers: decoding/ provides the actual token-generation algorithms
+  (greedy, top-k/top-p sampling, ragged batch decode, speculative decoding) that Layer 1-3 call
+  into. benchmarks/ is a separate harness that drives all of the above with synthetic or real
+  workloads and writes CSVs - it is explicitly not part of the engine; it is how we prove
+  performance claims later.
+
+
+5. MILESTONE M1 - MODEL, FROM SCRATCH, WITH HF PARITY
+---------------------------------------------------------
+What it is: a hand-written Llama/Qwen2 decoder, built to match HuggingFace's math exactly, not
+approximately.
+
+Key pieces:
+  - ModelConfig.from_hf(path): reads config.json, only accepts model_type "llama" or "qwen2",
+    raises a clear ValueError for anything else. attention_bias is auto-set True for Qwen2 (q/k/v
+    have bias in that family) and read from config for Llama. If a Llama config has rope_scaling
+    set to anything other than "default", it raises NotImplementedError on purpose - we do not
+    silently approximate Llama-3.1's rope scaling, we flag it as unimplemented (fixed in M6.0).
+  - RMSNorm: computed in fp32 internally even if the model runs in bf16, matching HF's numerics.
+  - RoPE: rope_cos_sin/apply_rope using HF's "rotate_half" layout, cos/sin cached once per device.
+  - Attention: grouped-query attention done through PyTorch's scaled_dot_product_attention with
+    enable_gqa=True when available, with a manual repeat_interleave fallback for older PyTorch -
+    correctness does not depend on which path is used.
+  - CausalLM.forward supports tied or untied embedding/lm_head weights, picked from the checkpoint
+    config, not hardcoded.
+  - loader.load(path): reads *.safetensors, strips the "model." prefix HF uses, drops the
+    rotary_emb.inv_freq buffers (we recompute RoPE ourselves), and fails loudly (RuntimeError
+    listing the actual missing/unexpected keys) if the checkpoint does not match the architecture -
+    it never loads a partially-wrong model silently.
+
+Tests (test_parity_tiny.py, 13 tests): builds small random Llama and Qwen2 configs (both tied and
+untied embeddings, both MHA and MQA/GQA head ratios), constructs the equivalent HF model with the
+same random weights, and asserts the logits match within a tight numeric tolerance and that greedy
+generation produces byte-identical token ids. Also tests causality (a later token can never change
+an earlier one's output), and that a malformed/missing-key checkpoint raises instead of loading.
+
+Known gap carried forward: Llama-3.1-style rope_scaling is not implemented yet (raises clearly,
+scheduled for M6.0). Real-checkpoint parity against an actual Qwen/Llama download
+(test_parity_real.py) is written but skips automatically unless NANOINFER_MODEL points at a real
+local checkpoint - it has not been run on real weights yet, only on random tiny models.
+
+
+6. MILESTONE M2 - KV CACHE AND THE DECODE LOOP
+----------------------------------------------------
+What it is: turning the O(n^2) naive forward into real incremental decoding.
+
+Key pieces:
+  - KVCache: one contiguous, pre-allocated [batch, kv_heads, max_len, head_dim] tensor per layer
+    for K and for V. seq_len tracks how many tokens are currently valid. crop(n) rolls the cache
+    back to its first n tokens without touching memory - this one method is what M5's speculative
+    decoding rollback is built on.
+  - decoding/generate.py: feeds only the newest token(s) through the model each step instead of the
+    whole sequence, appends to the cache, repeats until max_new_tokens or eos.
+  - Sampling (decoding/sampling.py): filtered_probs implements temperature scaling, top-k, and
+    top-p (nucleus) filtering as one shared function, and sample() draws from it (or argmax when
+    temperature==0). This exact function is reused unchanged by the speculative decoder in M5, which
+    matters for correctness there.
+
+Tests (test_m2.py, 21 tests) cover: cached decode matches the uncached O(n^2) path token for token,
+cache overflow raises instead of corrupting memory, crop/reset behave correctly at the boundaries,
+and the sampling filters produce valid probability distributions (rows sum to 1, top-k/top-p actually
+restrict support) and respect a fixed random seed (reproducible, and seed-sensitive when the seed
+changes).
+
+bench_decode.py measures KV-cache vs. no-cache decode throughput on a real checkpoint (no numbers
+published until that is run on the A6000).
+
+
+7. MILESTONE M3 - RAGGED BATCHING (STATIC BASELINE)
+---------------------------------------------------------
+What it is: letting a single batch contain prompts of different lengths, which real traffic always
+has, plus the "naive" static-batch serving model we later beat with continuous batching.
+
+Key pieces:
+  - Left-padding with an explicit boolean attention_mask ([B, total_len], 1 = real token): the
+    model derives each row's own RoPE positions from its own mask (so padding never shifts a real
+    token's position), and padding slots are mathematically excluded from attention, not just
+    zeroed out afterward - a padding query attends only to itself so no softmax row is ever
+    completely masked (that detail matters: a fully-masked softmax row produces NaN, and NaN would
+    silently poison every later token through the residual stream).
+  - batch_generate.generate_ragged: runs a batch of unequal-length prompts and unequal
+    max_new_tokens per row, and reports decode_slots_wasted (how many of the batch's compute slots
+    went to rows that had already finished but had to wait for the slowest row) - this is the exact
+    inefficiency continuous batching (M4) is built to remove.
+  - static_batch.py: select_batch (FIFO or length-aware grouping to reduce padding) and
+    serve_closed_loop, a closed-loop simulator: C simulated clients, each with exactly one request
+    in flight at a time, feeding the static scheduler. It measures TTFT, inter-token latency, and
+    end-to-end latency the same way M4's engine-based simulator does, so the two are a fair,
+    apples-to-apples comparison later.
+
+Tests (test_m3.py, 25 tests): ragged batches produce identical per-row outputs to running each
+prompt alone (padding changes nothing); masks at the extreme (single real token, all-but-one
+padded) don't NaN; select_batch's FIFO and length-aware modes are checked for which requests they
+actually pick and that nothing is dropped or duplicated; closed-loop metrics are checked against a
+hand-computed timeline on a tiny deterministic case.
+
+bench_serving.py sweeps batch size x concurrency (synthetic lognormal lengths, or a ShareGPT-style
+JSON file) and writes tok/s, req/s, TTFT/ITL/E2E p50 and p99, mean batch size, and padding+idle
+waste % to CSV.
+
+
+8. MILESTONE M4 - PAGEDATTENTION + CONTINUOUS BATCHING
+-------------------------------------------------------------
+What it is: the actual vLLM-style memory and scheduling model - the centerpiece of the project so
+far.
+
+Key pieces:
+  - BlockAllocator: a plain free-list over a fixed number of physical blocks. alloc() pops one,
+    free() pushes it back and raises if the block was not actually allocated (catches double-free
+    bugs instead of corrupting state silently). Supports a shuffle_seed so tests can force
+    non-contiguous block tables (a real allocator will almost never hand out contiguous blocks after
+    some churn, and we want tests to exercise that, not the easy contiguous case).
+  - PagedKVCache: one physical pool of shape [num_blocks * block_size, kv_heads, head_dim] per
+    layer, shared by every sequence in the engine. Each sequence has a block table (list of
+    physical block ids) and a token count. allocate() reserves blocks for a fresh prompt;
+    reserve_slot() grows a running sequence by exactly one token, grabbing a new block only when
+    the current tail block is full; free() returns all of a sequence's blocks to the allocator in
+    one call. prefill_batch()/decode_batch() build the per-step PagedBatch (slot mapping for new
+    tokens, and for decode: a gathered block-table index + mask so attention can read each
+    sequence's full history out of the shared pool).
+  - Attention.forward_paged / Block.forward_paged / CausalLM.forward_paged: the same attention math
+    as the dense path, but K/V get written into (and read from) the shared pool at the slots the
+    PagedBatch specifies instead of a private contiguous tensor. Prefill writes+attends over one
+    sequence's own fresh K/V; decode gathers each sequence's entire history through its block table
+    (a PyTorch gather - correct, not yet fast; a Triton kernel to speed this up specifically is
+    M9's job).
+  - ContinuousScheduler: every step, (1) each running sequence tries to reserve one KV slot for its
+    next token; if the pool is full, the newest running sequence is preempted - its blocks are
+    freed and it goes back to the front of the wait queue, to be recomputed (re-prefilled on its
+    full prompt+generated-so-far) later - (2) strict FCFS admission of waiting sequences while there
+    is a free sequence slot (max_num_seqs), free prefill-token budget (max_prefill_tokens), and
+    enough spare blocks above a safety watermark. No step both preempts and admits in the same pass
+    (that would thrash).
+  - LLMEngine: add_request/step/run_until_done/generate on top of the scheduler+cache, with
+    per-request sampling parameters and a per-request RNG seeded deterministically from the request
+    id when none is given.
+
+Tests (test_m4.py, 40 tests): block allocator invariants (never double-free, never hand out a block
+twice, free+used counts always add up to the total); PagedKVCache slot math against hand-worked
+examples including non-contiguous block tables; paged decode attention produces identical logits to
+the dense KVCache path on the same sequence; the scheduler's FCFS ordering, watermark, and
+preemption-victim selection are each checked directly; and the big end-to-end check: a workload that
+forces at least one preemption still produces byte-identical output to a run with enough blocks that
+nothing is ever preempted (because the preempted sequence is correctly recomputed from its full
+prompt+generated tokens, not resumed from stale state).
+
+bench_continuous.py runs the same closed-loop simulator shape as M3's but against LLMEngine, so the
+static-batching numbers and the continuous-batching numbers are directly comparable once both are
+run on the A6000.
+
+
+9. MILESTONE M5 - SPECULATIVE DECODING
+--------------------------------------------
+What it is: using a cheap "drafter" to propose several tokens at once and verifying all of them
+against the real model in a single forward pass, to turn multiple sequential model calls into one.
+
+Key pieces:
+  - Two interchangeable drafters, both exposing reset(max_len) and
+    propose(ctx, k, temperature, top_k, top_p, generator) -> (tokens, q_or_None):
+      - DraftModel: a second, smaller CausalLM with its own KVCache. On every call it works out the
+        longest common prefix between what it already has cached and the new context, crops its
+        cache back to that point (cheap, thanks to KVCache.crop), and only feeds the new tail - so a
+        rejected draft never leaves stale state behind.
+      - NgramDrafter: no model at all. It looks for the most recent earlier occurrence of the
+        current context's last few tokens and proposes whatever followed it last time ("prompt
+        lookup decoding"). Free, and surprisingly effective on repetitive text.
+  - speculative_verify: given the draft tokens, the draft's own probabilities (or None if the
+    drafter is deterministic), and the target model's logits for every position in one go, decides
+    how many draft tokens to accept plus exactly one more token to emit:
+      - greedy (temperature 0): accept draft[i] only if it equals the target's own argmax at that
+        position. The moment a token would differ, stop and emit the target's argmax instead. This
+        means the final output is provably, not approximately, identical to running plain greedy
+        decoding with no drafter at all - test_matrix_equals_plain_greedy checks this directly across
+        7 different drafters x k in {1,2,4,7} x 3 prompt lengths.
+      - sampling (temperature > 0): standard rejection sampling - accept draft token x with
+        probability min(1, p(x)/q(x)) where p is the target's distribution and q is the draft's; on
+        rejection, resample from the normalized residual max(p - q, 0). This is the textbook
+        construction that provably reproduces the target distribution exactly, not approximately -
+        verified with a 3-token joint-distribution test (2000 trials, top_k=2 so there are only 8
+        possible 3-token outcomes to count) asserting total variation distance to the true target
+        law is under 0.07.
+  - speculative_generate: drives the whole loop - draft up to k tokens, one target forward pass
+    scores [last_accepted_token, draft_1, ..., draft_k] simultaneously, verify, roll the target's
+    KVCache back to exactly the accepted prefix with crop(), repeat. Reports SpecStats
+    (acceptance rate, tokens emitted per target forward pass, per-step timings).
+  - expected_tokens_per_step(alpha, k): the closed-form geometric-series formula for how many tokens
+    you'd expect per target pass if every draft token were accepted independently with probability
+    alpha - used to sanity-check measured acceptance rates against theory, not as a performance claim
+    by itself.
+
+Tests (test_m5.py, 28 tests): greedy-exactness matrix (drafter x k x prompt length, as above); the
+sampling joint-distribution test; unit tests on speculative_verify's accept/reject boundary
+(including a token that has zero draft probability but nonzero target probability, which has to be
+rejected and then is a valid resample candidate); argument validation (k<1, mismatched vocab sizes
+between draft and target, wrong-shaped logits); eos handling mid-draft; and the formula test for
+expected_tokens_per_step against a brute-force sum.
+
+Known gaps carried forward on purpose:
+  - Batch size 1 only - not wired into LLMEngine/ContinuousScheduler yet. That integration is M7.5.
+  - speculative_verify currently does one .item() GPU-CPU sync per draft position inside its loop.
+    Correct, but each sync is a pipeline stall on GPU. Fixed (vectorized, one sync per step) in M6.0,
+    with every M5 test required to still pass unchanged afterward - this is a performance fix, not a
+    behavior change.
+  - No real speedup number exists yet - bench_spec.py is written and runs on the CPU smoke config,
+    but has not been run against real draft+target checkpoints on an A6000.
+
+
+10. WHERE THINGS STAND TODAY (verified, not claimed)
+----------------------------------------------------------
+Ran the full suite in one sitting on the dev machine (CPU, Windows, PyTorch):
+  test_parity_tiny.py   13 tests
+  test_m2.py             21 tests
+  test_m3.py             25 tests
+  test_m4.py             40 tests
+  test_m5.py             28 tests
+  test_parity_real.py     1 test  - skipped (needs NANOINFER_MODEL pointed at a real checkpoint)
+  ---------------------------------
+  Total collected: 128, executed: 127, failures: 0, skipped: 1
+  Wall time: ~117 seconds on CPU.
+
+NOT verified yet (explicitly, so nobody mistakes silence for a claim):
+  - Parity against a real Qwen2.5/Llama checkpoint on GPU.
+  - Any throughput, latency, or memory number from an A6000 (bench_decode, bench_serving,
+    bench_continuous, bench_spec have never been run on real hardware).
+  - Any quality/perplexity number - there is no quantization yet, so there is nothing to measure.
+
+
+11. ROADMAP - M6.0 THROUGH M12
+------------------------------------
+Each milestone below follows the same process as M1-M5: new tests in tests/test_mN.py, a full
+regression run across everything built so far, a mutation-testing pass with >= 8 injected bugs (8+
+for most milestones, each one required to be caught by some test or a test gets added), a benchmark
+script that writes CSV, a README section, a version bump, and one zip per milestone.
+
+M6.0 - Hardening (small, done first, before new features)
+  - Implement Llama-3.1's rope_scaling ("llama3" type: low/high frequency factor,
+    original_max_position_embeddings), tested against the published reference formula. Unknown
+    rope types keep raising a clear error - we only remove the gap we're actually closing.
+  - Remove the per-position .item() GPU sync in speculative_verify; make accept/reject fully
+    vectorized with a single sync per step. Output must stay byte-identical - all of M5's existing
+    tests have to pass unchanged, that's the acceptance bar.
+  Checkpoint: all 127+ existing tests green, plus new M6.0 tests; M5's mutation suite re-checked.
+
+M6 - Weight-only quantization (INT8, INT4)
+  - A quant/ package: QuantLinear as a drop-in replacement for nn.Linear, and
+    quantize_model(model, scheme, group_size, skip=[...]) to convert a loaded model layer by layer
+    (skipping things like the embedding/lm_head by default).
+  - INT8: symmetric, per-output-channel scales. INT4: group-wise (group size 32/64/128), two
+    4-bit values packed per byte, with per-group scales (and optionally zero-points).
+  - Plain round-to-nearest (RTN) is the required baseline; GPTQ/AWQ-style calibration only if time
+    allows on top of that.
+  - Dequantize-then-matmul in plain PyTorch for now (a fused Triton kernel is M9's job - M6 is about
+    correctness and memory savings, not speed yet).
+  - Has to work, unmodified from the caller's point of view, with KVCache, PagedKVCache, LLMEngine,
+    and speculative decoding (e.g. a quantized target model with an fp16 draft model).
+  Tests: pack/unpack round-trips exactly; quantize-then-dequantize error is bounded by scale/2 per
+  element; odd shapes and group sizes that don't divide evenly raise clear errors; fp16 vs INT8 vs
+  INT4 logit error is measured on tiny models with a stated tolerance, and greedy top-1 agreement
+  rate is reported, not assumed; parameter byte counts are asserted exactly (not "roughly 4x
+  smaller" - the literal byte count); a quantized model's state_dict round-trips bit-exactly through
+  save/load.
+  Benchmark (bench_quant.py): weight memory, decode tok/s, and perplexity on a real text file, for
+  fp16/bf16 vs INT8 vs INT4(group=128) - quality numbers only ever reported from real weights on the
+  A6000.
+  Mutants to catch (>= 8): wrong nibble order when packing two INT4 values per byte, scale applied
+  per-row instead of per-group (or vice versa), off-by-one in which group a value's scale comes
+  from, missing zero-point term, a sign error in the dequant formula, a layer that should be
+  skipped (e.g. lm_head) getting quantized anyway, and an overflow when packing values outside the
+  INT4 range.
+
+M7 - Prefix caching
+  - Hash whole KV blocks by (parent block's hash, the token ids in this block) inside
+    BlockAllocator/PagedKVCache. Identical shared blocks (e.g. the same system prompt across many
+    requests) are reference-counted and reused instead of recomputed; the instant two sequences'
+    content diverges inside a shared block, that block is copy-on-written (duplicated) so one
+    sequence's future writes never touch another's cached data. Cached-but-currently-unreferenced
+    blocks are evicted LRU when the pool needs space.
+  - The scheduler, on admitting a new request, matches the longest already-cached prefix and skips
+    prefill for exactly that many tokens. Has to keep working correctly alongside M4's
+    preemption-by-recompute and watermark logic, not as a separate code path bolted on.
+  - Off by default (enable_prefix_caching flag), so nothing about M1-M6's behavior changes for
+    anyone who doesn't turn it on.
+  Tests: output is identical with the flag on vs. off, both for greedy and for seeded sampling;
+  refcounts never go negative; at every point "free blocks + cached blocks + in-use blocks" equals
+  the total pool size, with no leaked or double-freed blocks after all requests finish; a workload
+  with a shared system prompt shows a cache hit rate above zero and an exact, asserted count of
+  prefill tokens saved (not "fewer", the exact number); eviction order is verified LRU; a block
+  currently in use by a running sequence is never evicted; a hash collision between two different
+  token sequences is caught by actually comparing the token ids, not trusted blindly.
+  Benchmark: the workload generator gets a "shared prefix" mode; report cache hit rate, prefill
+  tokens saved, and TTFT p50/p99 with the flag on vs. off.
+  Mutants to catch (>= 8, examples): no copy-on-write on divergence, a block's parent hash computed
+  wrong, an in-use block getting evicted, a refcount not decremented on free, a partially-filled
+  block wrongly treated as a full cached block.
+
+M7.5 - Speculative decoding inside the engine
+  - Extend M5's speculative decoding from batch-1 standalone to batched, inside LLMEngine: each
+    sequence in a batch can accept a different number of draft tokens in the same step, so
+    PagedKVCache needs a "ragged rollback" - freeing or trimming each sequence's trailing blocks
+    back to its own accepted length, not one shared length for the whole batch.
+  - Has to keep working correctly with continuous batching and preemption at the same time - a
+    sequence that gets preempted mid-speculation can't leave half-written KV state behind.
+  - Opt-in per request; both drafters from M5 (ngram and a small draft model) supported.
+  - Same exactness bar as M5: greedy output with speculation on must equal greedy output with it
+    off; sampling must preserve the exact target distribution (same statistical test methodology as
+    M5, just run against the batched engine path).
+  Mutants to catch (>= 8, examples): an off-by-one in the ragged rollback that keeps or drops one
+  extra token, a block leak when a sequence's draft is fully rejected, the "bonus" token after a
+  partial accept attributed to the wrong sequence in a batch.
+
+M8 - CUDA Graphs for decode
+  - Capture the decode step as a CUDA graph for a bucketed set of batch sizes (1, 2, 4, 8, 16, ...),
+    with static input/output buffers and block tables padded to a fixed width per bucket, reusing
+    one graph memory pool across buckets.
+  - Prefill, batch sizes outside the captured buckets, and CPU all fall back to the normal eager
+    path - CUDA graphs are strictly an optimization layer underneath the existing decode path, not a
+    replacement for it.
+  - On GPU, graph-mode greedy output has to be identical to eager greedy output. On CPU, the code
+    just has to import cleanly and fall back to eager without error; GPU-specific tests are written
+    with skipUnless(cuda) so the CPU suite stays green and honest about what it did and didn't run.
+  Benchmark: decode inter-token latency, eager vs. graph, at batch sizes 1 through 32, on an A6000.
+  Checkpoint: CPU regression green; GPU tests exist and are explicitly labeled "not run in this
+  sandbox" unless a GPU was actually available when they ran.
+
+M9 - Triton kernels
+  - Three kernels: (a) paged decode attention with the block-table gather done inside the kernel
+    itself and GQA-aware (this directly replaces M4's PyTorch-gather decode path, which was always
+    flagged as "correct but slow"), (b) a fused INT4/INT8 dequantize+matmul kernel (replacing M6's
+    plain dequant-then-matmul), (c) optionally a fused RMSNorm+RoPE kernel.
+  - Every kernel ships with a pure-PyTorch reference implementation, a numerical test comparing
+    kernel output to that reference across many shapes and dtypes with a stated tolerance, and a
+    clean automatic fallback to the PyTorch reference when Triton/CUDA isn't available. Which path
+    runs is a config flag, not a silent runtime guess.
+  - Benchmarked against the PyTorch path both as a microbenchmark and end-to-end in the engine.
+  Checkpoint: reference/fallback paths tested and green on CPU; kernel-specific tests labeled "not
+  run in this sandbox" without a GPU; no speedup number is claimed that wasn't actually measured.
+
+M10 - Tensor + pipeline parallelism (across the two A6000 machines)
+  - Tensor parallel: column-parallel QKV and gate/up projections, row-parallel o_proj and down_proj,
+    with all-reduces where required; KV heads sharded across ranks; has to keep working with both
+    the paged cache and quantized layers from M6-M9, not a separate simplified path.
+  - Pipeline parallel: partition transformer layers across ranks with micro-batching.
+  - Built on torch.distributed - NCCL on GPU, gloo on CPU, so the CPU sandbox can still test the
+    actual logic. CPU tests spawn 2 and then 4 gloo processes with tiny models and assert logits and
+    greedy outputs match the single-process result within a stated tolerance.
+  - Multi-node launch script and README instructions (MASTER_ADDR, ports, torchrun).
+  - Honest framing in the README: tensor parallelism across two machines over ordinary Ethernet (not
+    NVLink/InfiniBand) is communication-bound; we report measured TP vs. PP numbers only if they
+    were actually measured, and say plainly if cross-machine TP turns out not to be worth it on this
+    hardware.
+  Mutants to catch (>= 8, examples): a missing all-reduce after a column-parallel layer, the wrong
+  axis sharded (rows vs. columns), KV heads split incorrectly across ranks.
+
+M11 - OpenAI-compatible server (FastAPI)
+  - Endpoints: /v1/completions, /v1/chat/completions (including streaming via server-sent events),
+    /v1/models, /health, /metrics (Prometheus text format).
+  - An async layer in front of LLMEngine: a background step loop, a request queue, cancellation when
+    a client disconnects (which has to actually free that request's KV blocks, not leak them),
+    backpressure/429 under load, and timeouts.
+  - Chat templating driven by the tokenizer, stop strings, max_tokens/temperature/top_p/top_k/seed,
+    n=1, and OpenAI-shaped error JSON on bad input.
+  - Tests with FastAPI's TestClient against a tiny model: response schema, that a streamed response
+    reassembles to exactly the same result as the non-streamed one, concurrent requests, that
+    cancelling a request actually frees its KV blocks, and invalid parameters returning 4xx.
+  - If the official openai Python client package can be installed in the test environment, verify it
+    can talk to this server end to end.
+
+M12 - Benchmarks, comparison, and release polish
+  - A reproducible benchmark harness: throughput, TTFT/ITL p50/p99, and memory, across several
+    concurrency levels and three workload shapes (random, shared-prefix, ShareGPT-like), run against
+    nanoinfer and against vLLM/HF TGI if they can be installed on the same machine (or against plain
+    HF generate as the fallback baseline if not) - same model, dtype, prompts, and seeds across all
+    of them, so the comparison is actually fair.
+  - Plots and result tables generated by a script directly from the CSVs - nothing hand-typed.
+  - A README rewrite: architecture diagram, a feature matrix, an explicit "implemented vs. not"
+    list, an honest comparison (nanoinfer is expected to be slower than a production engine like
+    vLLM - the point of this project is correctness, clarity, and measured analysis, not winning a
+    speed contest), reproduction commands, and short design notes per milestone.
+  - CI config (GitHub Actions running the CPU test suite), a LICENSE, a CONTRIBUTING file, proper
+    pyproject metadata, and a docs/ folder with short design write-ups (PagedAttention, the
+    scheduler, the speculative decoding math, the quantization format).
+  Checkpoint: a completely fresh clone - unzip, install, run the full suite - has to pass with no
+  manual fixes.
+
+
+12. DEFINITION OF DONE
+------------------------
+A single repository where:
+  1. A from-scratch Llama/Qwen inference engine serves an OpenAI-compatible API with continuous
+     batching, PagedAttention-style KV memory, prefix caching, speculative decoding, INT8/INT4
+     weight-only quantization, CUDA graphs, Triton kernels, and tensor/pipeline parallelism.
+  2. Every CPU-verifiable behavior is covered by a regression suite (hundreds of tests by the end),
+     and every milestone has been through mutation testing.
+  3. Every hardware-dependent claim - real-checkpoint parity, throughput, speedups, perplexity -
+     exists only as a number actually measured on the A6000s, with the exact command to reproduce
+     it, never as an estimate.
+  4. The README states plainly, for every feature, whether it is implemented, whether it has been
+     verified on real hardware, and what its known limits are.
