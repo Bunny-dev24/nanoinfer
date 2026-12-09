@@ -7,7 +7,9 @@ LLM inference engine from scratch in PyTorch. Milestones are appended cumulative
 | M1 Llama/Qwen2 from scratch, HF weight loader, parity tests | done (offline-tested; real-checkpoint test provided) |
 | M2 KV-cache, decode loop, sampling, decode benchmark, `enable_gqa` | done (offline-tested) |
 | M3 ragged (left-padded) static batching, attention masks, static scheduler, serving benchmark harness | done (offline-tested) |
-| M4+ PagedAttention + continuous batching, speculative, quant, prefix cache, CUDA Graphs, TP | planned |
+| M4 PagedAttention (block allocator, paged KV cache), continuous batching scheduler, `LLMEngine` | done (offline-tested) |
+| M5 speculative decoding (draft model + n-gram drafter, greedy and rejection sampling), batch 1 | done (offline-tested) |
+| M6+ Llama-3.1 rope scaling, quantization, prefix cache, CUDA Graphs, Triton kernels, TP/PP, OpenAI-compatible server | planned (see `ARCHITECTURE_AND_PLAN.txt`) |
 
 ## Setup
 ```bash
