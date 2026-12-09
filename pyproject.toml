@@ -3,6 +3,9 @@ name = "nanoinfer"
 version = "0.1.0"
 requires-python = ">=3.9"
 dependencies = ["torch>=2.1", "safetensors"]
-
+[project.optional-dependencies]
+test = ["transformers>=4.40", "huggingface_hub", "pytest"]
+bench = ["transformers>=4.40", "matplotlib"]
+dev = ["nanoinfer[test,bench]"]
 [tool.setuptools.packages.find]
 include = ["nanoinfer*"]

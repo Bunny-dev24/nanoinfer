@@ -12,6 +12,8 @@ LLM inference engine from scratch in PyTorch. Milestones are appended cumulative
 ## Setup
 ```bash
 pip install -r requirements.txt        # matplotlib optional (plots)
+# or, as a package:
+pip install -e ".[dev]"                # core + test + bench extras (".[test]" / ".[bench]" for just one)
 ```
 
 ## Tests
